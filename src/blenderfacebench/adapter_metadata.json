@@ -1,0 +1,50 @@
+[
+  {
+    "adapter_name": "blenderfacebench",
+    "adapter_builders": ["Haochen Zhao"],
+    "original_benchmark": [
+      {
+        "split": "default",
+        "size": 130,
+        "harness": "agent",
+        "supported_agents": ["terminus-2-vision@2.0.0", "codex@0.162.1", "opencode@1.18.35", "hermes@0.21.6"],
+        "adaptable": true,
+        "notes": "Empty scene; 100 ICT, 10 FaceScape, 10 FLAME and 10 MPFB targets."
+      },
+      {
+        "split": "easy",
+        "size": 130,
+        "harness": "agent",
+        "supported_agents": ["terminus-2-vision@2.0.0", "codex@0.162.1", "opencode@1.18.35", "hermes@0.21.6"],
+        "adaptable": true,
+        "notes": "Same targets, initialized with the ICT mean face (leave-one-out on ICT)."
+      }
+    ],
+    "harbor_adapter": [
+      {
+        "split": "default",
+        "adapted_benchmark_size": 130,
+        "parity_benchmark_size": 0,
+        "parity_sampling_rate": 0,
+        "registry_benchmark_size": 0,
+        "added_agents": ["None"],
+        "parity_matching_agents": [],
+        "parity_unmatching_agents": [],
+        "parity_costs": null,
+        "notes": "Local generation only. No registry distribution of ground truth or oracle scripts."
+      },
+      {
+        "split": "easy",
+        "adapted_benchmark_size": 130,
+        "parity_benchmark_size": 0,
+        "parity_sampling_rate": 0,
+        "registry_benchmark_size": 0,
+        "added_agents": ["None"],
+        "parity_matching_agents": [],
+        "parity_unmatching_agents": [],
+        "parity_costs": null,
+        "notes": "Proposed parity: 10 ICT targets, one per block of ten. No model trials have run."
+      }
+    ]
+  }
+]

@@ -1,0 +1,14 @@
+jobs_dir: jobs
+n_attempts: 1
+n_concurrent_trials: 4
+environment:
+  type: docker
+  force_build: true
+  delete: true
+agents:
+  - name: oracle
+  # For the paper's agent, use scripts/run_agents.sh in the original checkout
+  # with AGENTS=terminus-2-vision and DATASET set to the absolute task directory.
+datasets:
+  - path: datasets/blenderfacebench
+  - path: datasets/blenderfacebench-easy
