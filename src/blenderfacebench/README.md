@@ -104,9 +104,9 @@ Use `--limit N` for the first N selected targets, `--data` and `--init-dir` for 
 
 Parity tests whether changing how the tasks are packaged changes an agent's scores. Both builders use Harbor, so the comparison is between the original builder's local Podman images and the adapter's per-task builds.
 
-**Published baseline (not a parity result).** [Table S1 of the paper](https://arxiv.org/pdf/2611.36353) reports **F@0.5% = 0.258**, **F@2% = 0.726** and **held-out silhouette IoU = 0.891** for DeepSeek-V4.1-Flash-1017 with `terminus-2-vision` on Easy ICT100. These are averages over 100 targets with one trial per target. They do not provide repeated scores on the ten targets below, so neither column of the [Harbor Index parity comparison](https://www.harbor-index.org/contribute#parity) uses them.
+**Proposed protocol — awaiting approval.** Both sides use the standard Codex CLI `0.162.1` with DeepSeek-V4.1-Flash-1017. The [original harness comparison](https://github.com/BlenderFaceBench/BlenderFaceBench-Open/blob/20d8db469da1b7aff4e9f3b5854f3c92da025d8a/scripts/run_paper.sh) used Codex on Easy ICT20. Neither those trials nor the paper's main ICT100 scores are paired results for this subset.
 
-**Proposed protocol — awaiting approval.** Neither side of the paired experiment has run. Both sides will use the paper's `terminus-2-vision` harness and the same model deployment, sampling settings, image history and 60-minute session limit. The host runs the agent and model client; the task container runs Blender and the agent's shell commands.
+Both sides use the upstream `AGENTS=codex` launcher. Its `PrebuiltCodex` wrapper uses Harbor's Codex agent with the CLI installed in the task image and a per-trial gateway key. Use the same [DeepSeek gateway profile](https://github.com/BlenderFaceBench/BlenderFaceBench-Open/blob/20d8db469da1b7aff4e9f3b5854f3c92da025d8a/configs/gateway/deepseek-v41-flash.toml) on both sides: Responses API, high reasoning, temperature 0.2, 131,072 context, local compaction at 64,000, 32,768 maximum output tokens, first image plus five most recent images, and 60 minutes per trial.
 
 The subset takes the first ICT identity in each consecutive block of ten (`ict_000`, `ict_010`, …, `ict_090`). It covers 10% of the paper's main cohort and 10/130 of the easy split. It does not test cross-domain or empty-scene performance. Three runs per side would yield 60 trials.
 
@@ -114,9 +114,9 @@ The subset takes the first ICT identity in each consecutive block of ten (`ict_0
 
 | Agent | Model | Metric | Runs per side | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
 | --- | --- | --- | --- | --- | --- | --- |
-| terminus-2-vision@2.0.0 | DeepSeek-V4.1-Flash-1017 | F@0.5% | 3 planned | 10/130 easy | Not run | Not run |
-| terminus-2-vision@2.0.0 | DeepSeek-V4.1-Flash-1017 | F@2% | 3 planned | 10/130 easy | Not run | Not run |
-| terminus-2-vision@2.0.0 | DeepSeek-V4.1-Flash-1017 | Hidden IoU | 3 planned | 10/130 easy | Not run | Not run |
+| codex@0.162.1 | DeepSeek-V4.1-Flash-1017 | F@0.5% | 3 planned | 10/130 easy | Not run | Not run |
+| codex@0.162.1 | DeepSeek-V4.1-Flash-1017 | F@2% | 3 planned | 10/130 easy | Not run | Not run |
+| codex@0.162.1 | DeepSeek-V4.1-Flash-1017 | Hidden IoU | 3 planned | 10/130 easy | Not run | Not run |
 
 Prepare both task sets from the adapters repository root. Use fresh output directories so that earlier runs cannot change the sample.
 
@@ -133,19 +133,13 @@ export ADAPTED="$PWD/datasets/blenderfacebench-parity"
 uv run --project "$ADAPTER" --frozen blenderfacebench --split parity --output-dir "$ADAPTED"
 ```
 
-The following is a **run plan**, not a record of completed experiments. It requires the [upstream Podman setup, model gateway and matching profile](https://github.com/BlenderFaceBench/BlenderFaceBench-Open#quick-start). Run only after approval. Use a fresh job prefix for each experiment; the upstream launcher resumes existing names. `TASKS=""` explicitly selects all ten tasks rather than the launcher's default smoke tests.
+The following is a **run plan**, not a record of completed experiments. Use the [upstream Podman setup and gateway](https://github.com/BlenderFaceBench/BlenderFaceBench-Open#quick-start) with the `deepseek-v41-flash` profile. After approval, verify the exact served model ID, image inputs and Responses API on both sides in a separate smoke test. Use a fresh prefix for scored runs; the launcher resumes existing job names. Inspect both jobs before starting the next pair.
 
 ```bash
-export PREFIX="bfb-parity-$(date +%Y%m%d-%H%M%S)"
-(
-  set -e
-  cd "$BFB_ROOT"
-  export MODEL=deepseek-v41-flash AGENTS=terminus-2-vision TASKS=""
-  for run in 1 2 3; do
-    DATASET="$ORIGINAL" JOB_NAME="$PREFIX-o$run" bash scripts/run_agents.sh
-    DATASET="$ADAPTED" JOB_NAME="$PREFIX-h$run" bash scripts/run_agents.sh
-  done
-)
+export PREFIX="bfb-codex-$(date +%Y%m%d-%H%M%S)"
+bash "$ADAPTER/scripts/run_parity.sh" 1
+bash "$ADAPTER/scripts/run_parity.sh" 2
+bash "$ADAPTER/scripts/run_parity.sh" 3
 uv run --project "$ADAPTER" --frozen python "$ADAPTER/scripts/compare_parity.py" \
   --original "$BFB_ROOT/jobs/$PREFIX-o"{1,2,3} \
   --harbor "$BFB_ROOT/jobs/$PREFIX-h"{1,2,3}
@@ -156,7 +150,7 @@ For each metric, average the ten task scores within a run, then report the mean 
 ## Notes & Caveats
 
 - **Portability:** by default, each Dockerfile installs its dependencies and checks the Blender download. On Podman hosts where Compose cannot download dependencies, run `uv run --project "$ADAPTER" --frozen python "$ADAPTER/scripts/build_runtime.py"` once, then add `--prebuilt-runtime` to generation commands. This reuses dependency layers, not target data or verifier outputs.
-- **Harness scope:** the adapter does not bundle the upstream Codex, OpenCode or Hermes CLIs. The proposed comparison uses the original host-side vision agent on both sides. No prompt or scoring changes were needed.
+- **Codex:** regenerate `--split parity` tasks in a fresh directory. Only their agent images include Codex. For `--prebuilt-runtime`, first run `uv run --project "$ADAPTER" --frozen python "$ADAPTER/scripts/build_runtime.py" --codex`. The verifier and regular `default` and `easy` builds do not include the CLI.
 - **Data terms:** the [dataset card](https://huggingface.co/datasets/VectorZhao/BlenderFaceBench) describes the source-specific licenses, including restrictions on FaceScape data. Do not publish generated tasks, verifier images or raw Oracle jobs. The adapter distributes the generator only.
 
 ## Installation / Prerequisites

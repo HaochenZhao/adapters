@@ -20,6 +20,11 @@ def build(dockerfile: str, tag: str, context: str, options: list[str]) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--codex",
+        action="store_true",
+        help="Also build the pinned Codex agent image required by --split parity",
+    )
+    parser.add_argument(
         "--blender-cache",
         type=Path,
         help="Trusted upstream cache containing the verified blender-5.2.1-linux-x64 directory",
@@ -44,7 +49,7 @@ RUN ln -s /opt/blender/blender-5.2.1-linux-x64/blender /usr/local/bin/blender \\
         --python-expr "import bpy, numpy; assert bpy.app.version == (5, 2, 1)"
 """
         )
-    # Neither build context contains a specific task or a solution.
+    # No build context contains a specific task or a solution.
     with tempfile.TemporaryDirectory() as ctx:
         build(base, RUNTIME_IMAGES["agent"], ctx, options)
         build(
@@ -53,6 +58,14 @@ RUN ln -s /opt/blender/blender-5.2.1-linux-x64/blender /usr/local/bin/blender \\
             ctx,
             [],
         )
+        if args.codex:
+            codex = (TEMPLATE / "environment/codex.Dockerfile").read_text()
+            build(
+                f"FROM {RUNTIME_IMAGES['agent']}\n{codex}",
+                RUNTIME_IMAGES["codex"],
+                ctx,
+                [],
+            )
 
 
 if __name__ == "__main__":

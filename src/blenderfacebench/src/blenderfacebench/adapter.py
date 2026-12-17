@@ -15,6 +15,7 @@ import tomli_w
 TEMPLATE = Path(__file__).with_name("task-template")
 RUNTIME_IMAGES = {
     "agent": "localhost/blenderfacebench-runtime/agent:5.2.1",
+    "codex": "localhost/blenderfacebench-runtime/agent:5.2.1-codex-0.162.1",
     "verifier": "localhost/blenderfacebench-runtime/verifier:5.2.1",
 }
 SOURCE_COMMIT = "20d8db469da1b7aff4e9f3b5854f3c92da025d8a"
@@ -38,6 +39,25 @@ SCORER = (
 )
 # One identity from each consecutive block of ten in the paper's ICT100 cohort.
 PARITY_IDS = tuple(f"ict_{i:03d}" for i in range(0, 100, 10))
+
+
+def task_dockerfiles(split: str, prebuilt_runtime: bool) -> tuple[str, str]:
+    """Keep Codex in the parity agent only, before any task-specific layers."""
+    common = (TEMPLATE / "environment/Dockerfile").read_text()
+    scoring = (TEMPLATE / "tests/Dockerfile").read_text()
+    boundary = common.index("COPY runtime/")
+    base, tools = common[:boundary], common[boundary:]
+    if prebuilt_runtime:
+        role = "codex" if split == "parity" else "agent"
+        agent = f"FROM {RUNTIME_IMAGES[role]}\n{tools}"
+        verifier = f"FROM {RUNTIME_IMAGES['verifier']}\n{tools}"
+        scoring = scoring[scoring.index("COPY blenderfacebench/") :]
+    else:
+        if split == "parity":
+            base += (TEMPLATE / "environment/codex.Dockerfile").read_text()
+        agent = base + tools
+        verifier = common
+    return agent + "\nCOPY . /app/\n", verifier + scoring
 
 
 def check_digest(path: Path, expected: str) -> None:
@@ -148,16 +168,7 @@ class BlenderFaceBenchAdapter:
 
         # Use explicit allowlists: never copy a checkout, a cache or GT into the agent.
         agent, tests = task / "environment", task / "tests"
-        common = (TEMPLATE / "environment/Dockerfile").read_text()
-        agent_file = common
-        verifier_file = common + (TEMPLATE / "tests/Dockerfile").read_text()
-        if self.prebuilt_runtime:
-            # Only substitute the OS/Blender dependencies. All benchmark code,
-            # inputs and separate grading artifacts still come from each task.
-            tools = common[common.index("COPY runtime/") :]
-            scoring = verifier_file[verifier_file.index("COPY blenderfacebench/") :]
-            agent_file = f"FROM {RUNTIME_IMAGES['agent']}\n{tools}"
-            verifier_file = f"FROM {RUNTIME_IMAGES['verifier']}\n{tools}{scoring}"
+        agent_file, verifier_file = task_dockerfiles(self.split, self.prebuilt_runtime)
         for context in (agent, tests):
             runtime = context / "runtime"
             runtime.mkdir()
@@ -165,7 +176,7 @@ class BlenderFaceBenchAdapter:
                 source = self.repo_path / path
                 shutil.copyfile(source, runtime / source.name)
             shutil.copyfile(self.repo_path / "LICENSE", runtime / "LICENSE")
-        (agent / "Dockerfile").write_text(agent_file + "\nCOPY . /app/\n")
+        (agent / "Dockerfile").write_text(agent_file)
         for module in SCORER:
             dest = tests / module
             dest.parent.mkdir(parents=True, exist_ok=True)

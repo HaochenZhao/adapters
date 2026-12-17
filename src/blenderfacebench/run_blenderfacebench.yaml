@@ -7,8 +7,8 @@ environment:
   delete: true
 agents:
   - name: oracle
-  # For the paper's agent, use scripts/run_agents.sh in the original checkout
-  # with AGENTS=terminus-2-vision and DATASET set to the absolute task directory.
+  # For Codex + DeepSeek parity use this adapter's scripts/run_parity.sh
+  # with --split parity tasks; this full-split job remains Oracle-only.
 datasets:
   - path: datasets/blenderfacebench
   - path: datasets/blenderfacebench-easy

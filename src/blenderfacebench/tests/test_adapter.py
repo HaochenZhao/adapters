@@ -7,7 +7,37 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from blenderfacebench.adapter import PARITY_IDS, BlenderFaceBenchAdapter, select_ids
+from blenderfacebench.adapter import (
+    PARITY_IDS,
+    RUNTIME_IMAGES,
+    BlenderFaceBenchAdapter,
+    select_ids,
+    task_dockerfiles,
+)
+
+
+class CodexImageTests(unittest.TestCase):
+    def test_only_parity_agent_gets_codex(self):
+        for prebuilt in (False, True):
+            with self.subTest(prebuilt=prebuilt):
+                agent, verifier = task_dockerfiles("parity", prebuilt)
+                regular, regular_verifier = task_dockerfiles("easy", prebuilt)
+                self.assertEqual(
+                    (regular, verifier), task_dockerfiles("default", prebuilt)
+                )
+                self.assertEqual(verifier, regular_verifier)
+                self.assertNotIn("codex", regular + verifier)
+                self.assertIn("COPY runtime/", agent)
+                if prebuilt:
+                    self.assertTrue(
+                        agent.startswith(f"FROM {RUNTIME_IMAGES['codex']}\n")
+                    )
+                    self.assertNotIn("npm install", agent)
+                else:
+                    self.assertLess(
+                        agent.index("@openai/codex@0.162.1"),
+                        agent.index("COPY runtime/"),
+                    )
 
 
 class SelectionTests(unittest.TestCase):
