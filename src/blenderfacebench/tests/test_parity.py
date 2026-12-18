@@ -61,19 +61,217 @@ class ParityTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.jobs = [Path(tmp.name) / str(i) for i in range(4)]
         for index, job in enumerate(self.jobs):
+            job.mkdir()
+            (job / "result.json").write_text(
+                json.dumps(
+                    {
+                        "finished_at": "2000-01-01T01:02:00Z",
+                        "n_total_trials": len(PARITY_IDS),
+                        "stats": {
+                            "n_completed_trials": len(PARITY_IDS),
+                            "n_errored_trials": 0,
+                        },
+                    }
+                )
+            )
             for sample in PARITY_IDS:
                 name = sample if index < 2 else "easy-" + sample.replace("_", "-")
                 directory = job / sample
                 directory.mkdir(parents=True)
                 trial = {
                     "task_name": "blenderfacebench/" + name,
-                    "agent_info": {"name": "test", "model_info": {"name": "fixture"}},
-                    "finished_at": "2000-01-01T00:00:00Z",
+                    "agent_info": {
+                        "name": "codex",
+                        "version": "0.162.1",
+                        "model_info": {"name": "fixture"},
+                    },
+                    "exception_info": None,
+                    "agent_execution": {
+                        "started_at": "2000-01-01T00:00:00Z",
+                        "finished_at": "2000-01-01T01:00:01Z",
+                    },
+                    "verifier": {
+                        "started_at": "2000-01-01T01:00:05Z",
+                        "finished_at": "2000-01-01T01:01:00Z",
+                    },
+                    "finished_at": "2000-01-01T01:01:01Z",
+                    "verifier_environment_mode": "separate",
                     "verifier_result": {
-                        "rewards": {"init_f005": 0, **dict.fromkeys(METRICS, index / 4)}
+                        "rewards": {
+                            "init_f005": 0,
+                            "init_f02": 0,
+                            "submitted": 1,
+                            "replay_success": 1,
+                            "reward": index / 4,
+                            **dict.fromkeys(METRICS, index / 4),
+                        }
                     },
                 }
                 (directory / "result.json").write_text(json.dumps(trial))
+                logs = directory / "verifier"
+                logs.mkdir()
+                (logs / "reward.json").write_text(
+                    json.dumps(trial["verifier_result"]["rewards"])
+                )
+                (logs / "report.json").write_text(
+                    json.dumps(
+                        {
+                            "status": "scored",
+                            "sample_id": sample,
+                            "init_replay": {"success": True},
+                            "replay": {"success": True},
+                            "secondary": {
+                                "novel_views": {
+                                    "status": "computed",
+                                    "views": list(range(10)),
+                                    "mean_silhouette_iou": index / 4,
+                                }
+                            },
+                            "hidden_views": {
+                                "success": True,
+                                "renders": list(range(10)),
+                            },
+                        }
+                    )
+                )
+
+        self.folder = self.jobs[0] / PARITY_IDS[0]
+        self.result = self.folder / "result.json"
+        self.report = self.folder / "verifier/report.json"
+
+    def test_exceptions_with_intact_rewards_block_comparison(self):
+        trial = json.loads(self.result.read_text())
+        for kind in (
+            "EnvironmentBuildError",
+            "NetworkConnectionError",
+            "VerifierTimeoutError",
+            "AgentTimeoutError",
+        ):
+            with self.subTest(kind=kind):
+                trial["exception_info"] = {"exception_type": kind}
+                before = json.dumps(trial)
+                self.result.write_text(before)
+                with self.assertRaisesRegex(ValueError, "Trial exception"):
+                    compare(self.jobs[:2], self.jobs[2:])
+                with self.assertRaises(ValueError):
+                    compare(
+                        self.jobs[:2], self.jobs[2:], reviewed_deadlines=[self.folder]
+                    )
+                self.assertEqual(self.result.read_text(), before)
+
+    def test_reviewed_deadline_requires_full_budget_and_successful_verification(self):
+        trial = json.loads(self.result.read_text())
+        trial["exception_info"] = {
+            "exception_type": "AgentTimeoutError",
+            "exception_message": "Agent execution timed out after 3600.0 seconds",
+            "occurred_at": "2000-01-01T01:00:02Z",
+        }
+        self.result.write_text(json.dumps(trial))
+        job = self.jobs[0] / "result.json"
+        summary = json.loads(job.read_text())
+        summary["stats"]["n_errored_trials"] = 1
+        job.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "Trial exception"):
+            compare(self.jobs[:2], self.jobs[2:])
+
+        def reviewed():
+            return compare(
+                self.jobs[:2], self.jobs[2:], reviewed_deadlines=[self.folder]
+            )
+
+        output = reviewed()
+        self.assertEqual(
+            output["reviewed_deadlines"],
+            {"original": [[PARITY_IDS[0]], []], "harbor": [[], []]},
+        )
+        self.assertEqual(output["f005"]["original"]["runs"], [0, 0.25])
+        for phase, field, value in (
+            ("agent_execution", "finished_at", "2000-01-01T00:10:00Z"),
+            ("exception_info", "occurred_at", "2000-01-01T01:01:00Z"),
+            ("verifier", "finished_at", None),
+        ):
+            with self.subTest(phase=phase):
+                changed = json.loads(json.dumps(trial))
+                changed[phase][field] = value
+                self.result.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "execution timing"):
+                    reviewed()
+        self.result.write_text(json.dumps(trial))
+        self.report.write_text(
+            json.dumps(
+                {
+                    "status": "grader_error",
+                    "sample_id": PARITY_IDS[0],
+                    "init_replay": {"success": True},
+                }
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid grader"):
+            reviewed()
+
+    def test_non_model_or_missing_model_rejected(self):
+        trial = json.loads(self.result.read_text())
+        for name, model in (("nop", "fixture"), ("oracle", "fixture"), ("codex", "")):
+            with self.subTest(name=name):
+                trial["agent_info"].update(name=name, model_info={"name": model})
+                self.result.write_text(json.dumps(trial))
+                with self.assertRaisesRegex(ValueError, "Expected codex"):
+                    compare(self.jobs[:2], self.jobs[2:])
+
+    def test_incomplete_or_inconsistent_grading_rejected(self):
+        trial = json.loads(self.result.read_text())
+        trial["verifier"]["finished_at"] = None
+        before = self.result.read_text()
+        self.result.write_text(json.dumps(trial))
+        with self.assertRaisesRegex(ValueError, "execution timing"):
+            compare(self.jobs[:2], self.jobs[2:])
+        self.result.write_text(before)
+        data = json.loads(self.report.read_text())
+        data["secondary"]["novel_views"]["mean_silhouette_iou"] = 1
+        self.report.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Incomplete hidden views"):
+            compare(self.jobs[:2], self.jobs[2:])
+        data["secondary"]["novel_views"]["mean_silhouette_iou"] = 0
+        data["hidden_views"]["success"] = False
+        self.report.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Incomplete hidden views"):
+            compare(self.jobs[:2], self.jobs[2:])
+        (self.report.parent / "reward.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Inconsistent verifier rewards"):
+            compare(self.jobs[:2], self.jobs[2:])
+
+    def test_incomplete_job_or_unaccounted_errors_block_comparison(self):
+        job = self.jobs[0] / "result.json"
+        summary = json.loads(job.read_text())
+        summary["stats"]["n_completed_trials"] -= 1
+        job.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "Unfinished"):
+            compare(self.jobs[:2], self.jobs[2:])
+        summary["stats"].update(n_completed_trials=len(PARITY_IDS), n_errored_trials=1)
+        job.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "Unaccounted"):
+            compare(self.jobs[:2], self.jobs[2:])
+
+    def test_grader_confirmed_model_zeros_count(self):
+        trial = json.loads(self.result.read_text())
+        rewards = trial["verifier_result"]["rewards"]
+        for status in ("not_submitted", "replay_failed"):
+            with self.subTest(status=status):
+                report = {
+                    "status": status,
+                    "sample_id": PARITY_IDS[0],
+                    "init_replay": {"success": True},
+                }
+                if status == "replay_failed":
+                    report["replay"] = {"success": False}
+                rewards.update(
+                    submitted=int(status == "replay_failed"), replay_success=0
+                )
+                self.result.write_text(json.dumps(trial))
+                self.report.write_text(json.dumps(report))
+                (self.report.parent / "reward.json").write_text(json.dumps(rewards))
+                output = compare(self.jobs[:2], self.jobs[2:])
+                self.assertEqual(output["f005"]["original"]["runs"], [0, 0.25])
 
     def test_pairing_and_stats(self):
         result = compare(self.jobs[:2], self.jobs[2:])["f005"]
