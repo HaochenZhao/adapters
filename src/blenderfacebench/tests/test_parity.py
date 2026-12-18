@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.compare_parity import METRICS, PARITY_IDS, compare
+from scripts.compare_parity import METRICS, PARITY_IDS, compare, easy_metrics
 
 
 class LauncherTests(unittest.TestCase):
@@ -27,6 +27,9 @@ class LauncherTests(unittest.TestCase):
                 ):
                     task.mkdir(parents=True)
                     (task / "task.toml").touch()
+                    (task / "environment").mkdir()
+                    dockerfile = task / "environment/Dockerfile"
+                    dockerfile.write_text("RUN npm install -g @openai/codex@0.162.1\n")
             env = dict(
                 os.environ,
                 BFB_ROOT=tmp,
@@ -47,6 +50,35 @@ class LauncherTests(unittest.TestCase):
                     f"codex deepseek-v41-flash deepseek-v41-flash test-h2 {adapted} []",
                 ],
             )
+            sanity = subprocess.run(
+                [*command[:-1], "sanity"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("test-osanity", sanity.stdout)
+            self.assertIn("[ict_000 ict_020 ict_040 ict_060 ict_080]", sanity.stdout)
+            self.assertIn(
+                "[easy-ict-000 easy-ict-020 easy-ict-040 easy-ict-060 easy-ict-080]",
+                sanity.stdout,
+            )
+            dockerfile.write_text("FROM old-runtime\n")
+            stale = subprocess.run(
+                command, env=env, capture_output=True, text=True, check=False
+            )
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertEqual(stale.stdout, "")
+            dockerfile.write_text(
+                "FROM localhost/blenderfacebench-runtime/agent:5.2.1-codex-0.162.1\n"
+            )
+            (root / "jobs/test-h2").mkdir(parents=True)
+            existing = subprocess.run(
+                command, env=env, capture_output=True, text=True, check=False
+            )
+            self.assertNotEqual(existing.returncode, 0)
+            self.assertEqual(existing.stdout, "")
+            (root / "jobs/test-h2").rmdir()
             (adapted / "easy-ict-090/task.toml").unlink()
             failed = subprocess.run(
                 command, env=env, capture_output=True, text=True, check=False
@@ -272,6 +304,20 @@ class ParityTests(unittest.TestCase):
                 (self.report.parent / "reward.json").write_text(json.dumps(rewards))
                 output = compare(self.jobs[:2], self.jobs[2:])
                 self.assertEqual(output["f005"]["original"]["runs"], [0, 0.25])
+
+    def test_easy_gain_and_counts(self):
+        rows = [
+            {"f005": 0.75, "init_f005": 0.5},
+            {"f005": 0, "init_f005": 0.5},
+            {"f005": 0, "init_f005": 0},
+            {"f005": 1, "init_f005": 1},
+        ]
+        self.assertEqual(easy_metrics(rows), {"gain_f005": -1 / 6, "beats_init": 1})
+        self.assertIsNone(easy_metrics(rows[-1:])["gain_f005"])
+        paired = compare(self.jobs[:2], self.jobs[2:])
+        self.assertEqual(paired["gain_f005"], paired["f005"])
+        self.assertEqual(paired["beats_init"]["original"]["runs"], [0, 10])
+        self.assertEqual(paired["beats_init"]["harbor"]["runs"], [10, 10])
 
     def test_pairing_and_stats(self):
         result = compare(self.jobs[:2], self.jobs[2:])["f005"]

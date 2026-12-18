@@ -22,6 +22,11 @@ SOURCE_COMMIT = "20d8db469da1b7aff4e9f3b5854f3c92da025d8a"
 SOURCE_SHA256 = "05dcc0005f97f11eab39a72d17a555bf94ad455bd826b41711d2d0629e8f3df3"
 DATA_COMMIT = "2cb931214415061ad61e97ff53bd359b3a6c7e2a"
 MANIFEST_SHA256 = "7fbdb87ae7b7dbd690daccdf960e02613f8b6a5fdacc373b44fadecca64e0578"
+# Regenerated with USC-ICT/ICT-FaceKit@da5f95a607f5e6b37755b38d3385d7f2853732e5.
+INIT_MANIFEST_SHA256 = (
+    "45b7f2f3e8ee00ddf29bdba5604eceedd07f5e54a34f09287200decd45e39351"
+)
+INIT_SCRIPTS_SHA256 = "704746557de8a632517e99fb826ef9f65f50c2d7e42679b1bb34808eac5fbb77"
 RUNTIME = (
     "blenderfacebench/surface.py",
     "blenderfacebench/blender/worker.py",
@@ -57,13 +62,37 @@ def task_dockerfiles(split: str, prebuilt_runtime: bool) -> tuple[str, str]:
             base += (TEMPLATE / "environment/codex.Dockerfile").read_text()
         agent = base + tools
         verifier = common
-    return agent + "\nCOPY . /app/\n", verifier + scoring
+    # Mirror the files uploaded by the upstream builder. The runtime has already
+    # been installed under /opt/bfb; do not expose the build recipe in /app.
+    agent += "\nCOPY task.json /app/task.json\nCOPY reference/ /app/reference/\n"
+    if split in {"easy", "parity"}:
+        agent += "COPY submission/solution.py /app/submission/solution.py\n"
+    return agent, verifier + scoring
 
 
 def check_digest(path: Path, expected: str) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise ValueError(f"Unexpected SHA256 for {path}; check the pinned revision")
+
+
+def check_initialization(root: Path, ids: list[str]) -> None:
+    manifest = root / "manifest.json"
+    check_digest(manifest, INIT_MANIFEST_SHA256)
+    samples = json.loads(manifest.read_text())["samples"]
+    for sample in ids:
+        check_digest(root / sample / "init_mesh.npz", samples[sample]["sha256"])
+    # The manifest hashes only meshes, not the executable starting scripts.
+    # Pin the entire script set from the same full mean-face build, even when
+    # selecting only a subset for parity.
+    digest = hashlib.sha256()
+    for sample in sorted(samples):
+        with (root / sample / "init_solution.py").open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    if digest.hexdigest() != INIT_SCRIPTS_SHA256:
+        raise ValueError(
+            "Unexpected initialization scripts; rebuild the full pinned mean-face set"
+        )
 
 
 def check_source(repo: Path) -> None:
@@ -157,11 +186,15 @@ class BlenderFaceBenchAdapter:
         # launcher emitted by the pinned builder. Never package the mesh itself
         # in the public solution template.
         prompt = (task / "instruction.md").read_text()
-        rendered = (TEMPLATE / "instruction.md").read_text().format(
-            upstream_instruction=prompt.removesuffix("\n")
+        rendered = (
+            (TEMPLATE / "instruction.md")
+            .read_text()
+            .format(upstream_instruction=prompt.removesuffix("\n"))
         )
         if rendered != prompt:
-            raise ValueError(f"Instruction template changes the upstream prompt: {name}")
+            raise ValueError(
+                f"Instruction template changes the upstream prompt: {name}"
+            )
         launcher = Path("solution/solve.sh")
         if (task / launcher).read_bytes() != (TEMPLATE / launcher).read_bytes():
             raise ValueError(f"Oracle launcher differs from upstream: {name}")
@@ -221,12 +254,9 @@ class BlenderFaceBenchAdapter:
                 *ids,
             ]
             if prefix:
-                cmd.extend(
-                    [
-                        "--init-dir",
-                        str(self.init_dir or self.repo_path / "init-mean-face"),
-                    ]
-                )
+                init = self.init_dir or self.repo_path / "init-mean-face"
+                check_initialization(init, ids)
+                cmd.extend(["--init-dir", str(init)])
             try:
                 subprocess.run(cmd, check=True)
             except subprocess.CalledProcessError as exc:

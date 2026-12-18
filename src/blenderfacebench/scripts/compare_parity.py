@@ -171,6 +171,20 @@ def read_job(
     return agents.pop(), scores, deadlines
 
 
+def easy_metrics(rows):
+    # Match upstream aggregate.py: average per-task gains, not a ratio of means.
+    # A perfect initialization has no headroom and contributes no gain.
+    gains = [
+        (row["f005"] - row["init_f005"]) / (1 - row["init_f005"])
+        for row in rows
+        if row["init_f005"] < 1
+    ]
+    return {
+        "gain_f005": statistics.mean(gains) if gains else None,
+        "beats_init": sum(g > 0 for g in gains),
+    }
+
+
 def summarize(runs):
     return {
         "runs": runs,
@@ -196,10 +210,17 @@ def compare(original, adapted, *, reviewed_deadlines=()):
         side: [[p.name for p in deadlines] for _, _, deadlines in group]
         for side, group in (("original", jobs[:n]), ("harbor", jobs[n:]))
     }
-    for metric in METRICS:
-        runs = [
-            statistics.mean(row[metric] for row in rows.values()) for _, rows, _ in jobs
-        ]
+    per_run = [
+        {
+            **{m: statistics.mean(row[m] for row in rows.values()) for m in METRICS},
+            **easy_metrics(rows.values()),
+        }
+        for _, rows, _ in jobs
+    ]
+    for metric in (*METRICS, "gain_f005", "beats_init"):
+        runs = [row[metric] for row in per_run]
+        if None in runs:
+            raise ValueError(f"Undefined {metric}: no eligible tasks in a run")
         left, right = runs[:n], runs[n:]
         result[metric] = {
             "original": summarize(left),

@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -11,6 +12,7 @@ from blenderfacebench.adapter import (
     PARITY_IDS,
     RUNTIME_IMAGES,
     BlenderFaceBenchAdapter,
+    check_initialization,
     select_ids,
     task_dockerfiles,
 )
@@ -22,9 +24,19 @@ class CodexImageTests(unittest.TestCase):
             with self.subTest(prebuilt=prebuilt):
                 agent, verifier = task_dockerfiles("parity", prebuilt)
                 regular, regular_verifier = task_dockerfiles("easy", prebuilt)
-                self.assertEqual(
-                    (regular, verifier), task_dockerfiles("default", prebuilt)
-                )
+                empty, empty_verifier = task_dockerfiles("default", prebuilt)
+                self.assertEqual(empty_verifier, verifier)
+                self.assertNotIn("COPY submission/", empty)
+                self.assertNotIn("codex", empty)
+                for recipe in (regular, agent):
+                    self.assertIn(
+                        "COPY submission/solution.py /app/submission/solution.py",
+                        recipe,
+                    )
+                for recipe in (regular, agent, empty):
+                    self.assertIn("COPY task.json /app/task.json", recipe)
+                    self.assertIn("COPY reference/ /app/reference/", recipe)
+                    self.assertNotIn("COPY . /app/", recipe)
                 self.assertEqual(verifier, regular_verifier)
                 self.assertNotIn("codex", regular + verifier)
                 self.assertIn("COPY runtime/", agent)
@@ -38,6 +50,42 @@ class CodexImageTests(unittest.TestCase):
                         agent.index("@openai/codex@0.162.1"),
                         agent.index("COPY runtime/"),
                     )
+
+
+class GraderWrapperTests(unittest.TestCase):
+    def test_only_valid_grades_leave_a_reward_file(self):
+        wrapper = (
+            Path(__file__).parents[1]
+            / "src/blenderfacebench/task-template/tests/test.sh"
+        )
+        for status, f02, valid in (
+            ("grader_error", 0, False),
+            ("unknown", 0, False),
+            ("scored", 1, False),
+            ("scored", 0, True),
+            ("replay_failed", 0, True),
+            ("not_submitted", 0, True),
+        ):
+            with (
+                self.subTest(status=status, f02=f02),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                logs = Path(tmp)
+                (logs / "report.json").write_text(json.dumps({"status": status}))
+                reward = logs / "reward.json"
+                reward.write_text(json.dumps({"reward": 0, "f02": f02}))
+                # Stub just the grader invocation; exercise the actual shell exit path.
+                script = (
+                    wrapper.read_text()
+                    .replace("/logs/verifier", ".")
+                    .replace("python3 /opt/bfb/grade.py", ":")
+                )
+                result = subprocess.run(
+                    ["bash", "-c", script], cwd=logs, capture_output=True, check=False
+                )
+                self.assertEqual(result.returncode == 0, valid)
+                self.assertEqual(reward.exists(), valid)
+                self.assertTrue((logs / "report.json").exists())
 
 
 class SelectionTests(unittest.TestCase):
@@ -140,6 +188,50 @@ class IntegrationTests(unittest.TestCase):
             self.assertNotIn("apt-get", file)
             self.assertNotIn("curl ", file)
             self.assertEqual("COPY grade.py" in file, role == "verifier")
+
+    def test_parity_builds_keep_the_same_private_inputs(self):
+        adapter = BlenderFaceBenchAdapter(self.out, self.repo, split="parity", limit=1)
+        adapter.run()
+        task = self.out / "easy-ict-000"
+        agent = task / "environment"
+        self.assertIn("@openai/codex@0.162.1", (agent / "Dockerfile").read_text())
+        self.assertFalse(any(agent.rglob("*.npz")))
+        self.assertNotIn("codex", (task / "tests/Dockerfile").read_text())
+        files = (
+            "instruction.md",
+            "environment/reference/view_000.png",
+            "environment/submission/solution.py",
+            "solution/solution.py",
+            "tests/gt/evaluation_mesh.npz",
+            "tests/grade.py",
+            "tests/test.sh",
+        )
+        portable = {f: (task / f).read_bytes() for f in files}
+        adapter.prebuilt_runtime = adapter.overwrite = True
+        adapter.run()
+        self.assertIn(RUNTIME_IMAGES["codex"], (agent / "Dockerfile").read_text())
+        self.assertEqual(portable, {f: (task / f).read_bytes() for f in files})
+
+    def test_untrusted_initialization_rejected(self):
+        init = self.repo / "init-mean-face"
+        manifest = self.out / "manifest.json"
+        manifest.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "manifest.json"):
+            check_initialization(self.out, ["ict_000"])
+        manifest.write_bytes((init / "manifest.json").read_bytes())
+        for sample in json.loads(manifest.read_text())["samples"]:
+            if sample != "ict_000":
+                (self.out / sample).symlink_to(init / sample, target_is_directory=True)
+        target = self.out / "ict_000"
+        target.mkdir()
+        mesh = target / "init_mesh.npz"
+        mesh.write_bytes(b"bad mesh")
+        with self.assertRaisesRegex(ValueError, "init_mesh.npz"):
+            check_initialization(self.out, ["ict_000"])
+        mesh.write_bytes((init / "ict_000/init_mesh.npz").read_bytes())
+        (target / "init_solution.py").write_text("# modified")
+        with self.assertRaisesRegex(ValueError, "initialization scripts"):
+            check_initialization(self.out, ["ict_000"])
 
     def test_overwrite_is_scoped(self):
         adapter = BlenderFaceBenchAdapter(self.out, self.repo, task_ids=["ict_000"])
