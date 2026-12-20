@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import tomllib
@@ -11,6 +12,7 @@ from pathlib import Path
 from blenderfacebench.adapter import (
     PARITY_IDS,
     RUNTIME_IMAGES,
+    SUPPORTED_IDS,
     BlenderFaceBenchAdapter,
     check_initialization,
     select_ids,
@@ -53,39 +55,101 @@ class CodexImageTests(unittest.TestCase):
 
 
 class GraderWrapperTests(unittest.TestCase):
-    def test_only_valid_grades_leave_a_reward_file(self):
-        wrapper = (
-            Path(__file__).parents[1]
-            / "src/blenderfacebench/task-template/tests/test.sh"
+    def setUp(self):
+        self.report = {
+            "status": "scored",
+            "replay": {"success": True},
+            "hidden_views": {
+                "success": True,
+                "renders": [f"view_{i}.png" for i in range(10)],
+            },
+            "secondary": {
+                "novel_views": {
+                    "status": "computed",
+                    "views": [{"silhouette_iou": 0} for _ in range(10)],
+                    "mean_silhouette_iou": 0,
+                }
+            },
+        }
+        self.rewards = dict.fromkeys(
+            ("reward", "f005", "f01", "f02", "f05", "hidden_iou"), 0
         )
-        for status, f02, valid in (
-            ("grader_error", 0, False),
-            ("unknown", 0, False),
-            ("scored", 1, False),
-            ("scored", 0, True),
-            ("replay_failed", 0, True),
-            ("not_submitted", 0, True),
-        ):
-            with (
-                self.subTest(status=status, f02=f02),
-                tempfile.TemporaryDirectory() as tmp,
-            ):
-                logs = Path(tmp)
-                (logs / "report.json").write_text(json.dumps({"status": status}))
-                reward = logs / "reward.json"
-                reward.write_text(json.dumps({"reward": 0, "f02": f02}))
-                # Stub just the grader invocation; exercise the actual shell exit path.
-                script = (
-                    wrapper.read_text()
-                    .replace("/logs/verifier", ".")
-                    .replace("python3 /opt/bfb/grade.py", ":")
+        self.rewards.update(submitted=1, replay_success=1)
+
+    def check_wrapper(self, valid, split="default", grader=":"):
+        src = Path(__file__).parents[1] / "src/blenderfacebench"
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            report = logs / "report.json"
+            report.write_text(json.dumps(self.report))
+            reward = logs / "reward.json"
+            reward.write_text(json.dumps(self.rewards))
+            script = (
+                (src / "task-template/tests/test.sh")
+                .read_text()
+                .replace("/logs/verifier", ".")
+                .replace("python3 /opt/bfb/grade.py", grader)
+                .replace(
+                    "/tests/validation.py", shlex.quote(str(src / "validation.py"))
                 )
-                result = subprocess.run(
-                    ["bash", "-c", script], cwd=logs, capture_output=True, check=False
-                )
-                self.assertEqual(result.returncode == 0, valid)
-                self.assertEqual(reward.exists(), valid)
-                self.assertTrue((logs / "report.json").exists())
+                .replace("@SPLIT@", split)
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=logs, capture_output=True, check=False
+            )
+            self.assertEqual(result.returncode == 0, valid, result.stderr)
+            self.assertEqual(reward.exists(), valid)
+            self.assertTrue(report.exists())
+
+    def test_partial_hidden_views_fail_closed(self):
+        self.check_wrapper(True)  # A computed zero IoU is valid.
+        self.report["hidden_views"]["success"] = False
+        self.check_wrapper(False)
+        self.report["hidden_views"]["success"] = True
+        self.report["hidden_views"]["renders"].pop()
+        self.check_wrapper(False)
+        self.report["hidden_views"]["renders"].append("view_0.png")
+        self.check_wrapper(False)
+        self.report["hidden_views"]["renders"][-1] = "view_9.png"
+        views = self.report["secondary"]["novel_views"]
+        views["mean_silhouette_iou"] = 1
+        self.check_wrapper(False)
+        views["mean_silhouette_iou"] = 0
+        views["views"][0]["silhouette_iou"] = 1
+        self.check_wrapper(False)
+        views["views"][0]["silhouette_iou"] = 0
+        views["views"].pop()
+        self.check_wrapper(False)
+
+    def test_easy_requires_initialization_even_for_model_zero(self):
+        self.check_wrapper(False, "easy")
+        self.report["init_replay"] = {"success": False}
+        self.check_wrapper(False, "easy")
+        self.report["init_replay"]["success"] = True
+        self.rewards.update(init_f005=0, init_f01=0, init_f02=0, init_f05=0)
+        self.check_wrapper(True, "easy")
+        self.report.update(status="replay_failed", replay={"success": False})
+        self.rewards["replay_success"] = 0
+        self.check_wrapper(True, "easy")
+        for key in ("init_f005", "init_f01", "init_f02", "init_f05"):
+            del self.rewards[key]
+            self.check_wrapper(False, "easy")
+            self.rewards[key] = 0
+
+    def test_invalid_rewards_and_grader_failure(self):
+        self.check_wrapper(False, grader="false")
+        for value in (1, True, -1, float("nan")):
+            self.rewards["f02"] = value
+            self.check_wrapper(False)
+        self.rewards["f02"] = 0
+        for status in ("grader_error", "unknown"):
+            self.report["status"] = status
+            self.check_wrapper(False)
+        self.report = {"status": "not_submitted"}
+        self.rewards.update(submitted=0, replay_success=0)
+        self.check_wrapper(True)
+        self.rewards["hidden_iou"] = 0.1
+        self.check_wrapper(False)
 
 
 class SelectionTests(unittest.TestCase):
@@ -96,10 +160,34 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(select_ids(ids, "parity", ["easy-ict-020"], 1), ["ict_020"])
 
     def test_limit_after_explicit_selection(self):
-        ids = ["fs_pub_122", "ict_000", "ict_001"]
+        ids = ["flame_000", "ict_000", "ict_001"]
         self.assertEqual(
-            select_ids(ids, "default", ["ict-001", "fs_pub_122"], 1), ["ict_001"]
+            select_ids(ids, "default", ["ict-001", "flame_000"], 1), ["ict_001"]
         )
+
+    def test_release_scope_filters_before_limit(self):
+        approved = [f"ict_{i:03d}" for i in range(100)] + [
+            f"{domain}_{i:03d}" for domain in ("flame", "mpfb") for i in range(10)
+        ]
+        self.assertEqual(set(approved), SUPPORTED_IDS)
+        available = ["fs_pub_122", "new_domain_001", *approved]
+        for split in ("default", "easy"):
+            self.assertEqual(select_ids(available, split, None, None), approved)
+            self.assertEqual(select_ids(available, split, None, 1), ["ict_000"])
+        self.assertEqual(select_ids(available, "parity", None, None), list(PARITY_IDS))
+
+    def test_explicit_exclusions_cannot_be_bypassed_by_limit_or_alias(self):
+        available = ["ict_000", "fs_pub_122", *PARITY_IDS[1:]]
+        for split, task in [
+            ("default", "fs_pub_122"),
+            ("easy", "easy-fs-pub-122"),
+            ("parity", "fs-pub-122"),
+        ]:
+            with (
+                self.subTest(split=split),
+                self.assertRaisesRegex(ValueError, "Only ICT"),
+            ):
+                select_ids(available, split, ["ict_000", task], 1)
 
     def test_invalid_selection(self):
         for split, ids, limit in [
@@ -149,6 +237,10 @@ class IntegrationTests(unittest.TestCase):
                     (tests / "task.json").read_bytes(),
                 )
                 self.assertEqual((agent / "submission/solution.py").exists(), easy)
+                self.assertTrue((tests / "validation.py").is_file())
+                self.assertIn(
+                    f"/logs/verifier {split}\n", (tests / "test.sh").read_text()
+                )
                 if easy:
                     self.assertEqual(
                         (agent / "submission/solution.py").read_bytes(),
@@ -194,6 +286,7 @@ class IntegrationTests(unittest.TestCase):
         adapter.run()
         task = self.out / "easy-ict-000"
         agent = task / "environment"
+        self.assertIn("/logs/verifier easy\n", (task / "tests/test.sh").read_text())
         self.assertIn("@openai/codex@0.162.1", (agent / "Dockerfile").read_text())
         self.assertFalse(any(agent.rglob("*.npz")))
         self.assertNotIn("codex", (task / "tests/Dockerfile").read_text())
@@ -219,7 +312,7 @@ class IntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manifest.json"):
             check_initialization(self.out, ["ict_000"])
         manifest.write_bytes((init / "manifest.json").read_bytes())
-        for sample in json.loads(manifest.read_text())["samples"]:
+        for sample in SUPPORTED_IDS:
             if sample != "ict_000":
                 (self.out / sample).symlink_to(init / sample, target_is_directory=True)
         target = self.out / "ict_000"
@@ -232,6 +325,35 @@ class IntegrationTests(unittest.TestCase):
         (target / "init_solution.py").write_text("# modified")
         with self.assertRaisesRegex(ValueError, "initialization scripts"):
             check_initialization(self.out, ["ict_000"])
+
+    def test_initialization_does_not_read_excluded_artifacts(self):
+        init = self.repo / "init-mean-face"
+        data = json.loads((init / "manifest.json").read_text())
+        data["samples"] = {s: data["samples"][s] for s in SUPPORTED_IDS}
+        for sample in SUPPORTED_IDS:
+            (self.out / sample).symlink_to(init / sample, target_is_directory=True)
+        manifest = self.out / "manifest.json"
+        manifest.write_text(json.dumps(data))
+        check_initialization(self.out, ["ict_000"])
+        data["samples"]["fs_pub_122"] = {}
+        manifest.write_text(json.dumps(data))
+        check_initialization(self.out, ["ict_000"])
+        data["samples"]["ict_000"]["sha256"] = "0" * 64
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "manifest.json"):
+            check_initialization(self.out, ["ict_000"])
+
+    def test_legacy_output_rejected_without_deleting_it(self):
+        for name in ("fs-pub-122", "easy-fs-pub-122"):
+            legacy = self.out / name
+            legacy.mkdir()
+            with self.assertRaisesRegex(ValueError, "fresh --output-dir"):
+                BlenderFaceBenchAdapter(
+                    self.out, self.repo, limit=1, overwrite=True
+                ).run()
+            self.assertTrue(legacy.is_dir())
+            self.assertFalse((self.out / "ict-000").exists())
+            legacy.rmdir()
 
     def test_overwrite_is_scoped(self):
         adapter = BlenderFaceBenchAdapter(self.out, self.repo, task_ids=["ict_000"])

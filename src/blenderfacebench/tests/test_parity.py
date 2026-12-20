@@ -1,5 +1,6 @@
 """Synthetic unit fixtures for parsing and statistics, never benchmark results."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -131,6 +132,10 @@ class ParityTests(unittest.TestCase):
                     "verifier_result": {
                         "rewards": {
                             "init_f005": 0,
+                            "init_f01": 0,
+                            "init_f05": 0,
+                            "f01": 0,
+                            "f05": 0,
                             "init_f02": 0,
                             "submitted": 1,
                             "replay_success": 1,
@@ -155,13 +160,15 @@ class ParityTests(unittest.TestCase):
                             "secondary": {
                                 "novel_views": {
                                     "status": "computed",
-                                    "views": list(range(10)),
+                                    "views": [
+                                        {"silhouette_iou": index / 4} for _ in range(10)
+                                    ],
                                     "mean_silhouette_iou": index / 4,
                                 }
                             },
                             "hidden_views": {
                                 "success": True,
-                                "renders": list(range(10)),
+                                "renders": [f"view_{i}.png" for i in range(10)],
                             },
                         }
                     )
@@ -239,6 +246,66 @@ class ParityTests(unittest.TestCase):
             )
         )
         with self.assertRaisesRegex(ValueError, "Invalid grader"):
+            reviewed()
+
+    def test_agent_termination_is_explicit_and_preserves_session_end_score(self):
+        folder = self.jobs[3] / PARITY_IDS[0]
+        result = folder / "result.json"
+        trial = json.loads(result.read_text())
+        trial["agent_execution"]["finished_at"] = "2000-01-01T00:30:00Z"
+        trial["exception_info"] = {
+            "exception_type": "NonZeroAgentExitCodeError",
+            "exception_message": "Command failed (exit 137): codex exec",
+            "occurred_at": "2000-01-01T00:30:01Z",
+        }
+        result.write_text(json.dumps(trial))
+        job = folder.parent / "result.json"
+        summary = json.loads(job.read_text())
+        summary["stats"]["n_errored_trials"] = 1
+        job.write_text(json.dumps(summary))
+        artifact = folder / "artifacts/app/submission/solution.py"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("# checkpoint")
+        report = folder / "verifier/report.json"
+        data = json.loads(report.read_text())
+        data["submission_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        report.write_text(json.dumps(data))
+        trajectory = folder / "agent/trajectory.json"
+        trajectory.parent.mkdir()
+
+        def record(cmd):
+            call = {"function_name": "exec_command", "arguments": {"cmd": cmd}}
+            trajectory.write_text(
+                json.dumps({"steps": [{"source": "agent", "tool_calls": [call]}]})
+            )
+
+        def reviewed():
+            return compare(self.jobs[:2], self.jobs[2:], reviewed_terminations=[folder])
+
+        record("echo hello")
+        with self.assertRaisesRegex(ValueError, "termination command"):
+            reviewed()
+        record("pkill -f blender")
+        with self.assertRaisesRegex(ValueError, "Trial exception"):
+            compare(self.jobs[:2], self.jobs[2:])
+        output = reviewed()
+        self.assertEqual(
+            output["reviewed_agent_terminations"]["harbor"], [[], [folder.name]]
+        )
+        self.assertEqual(output["f005"]["harbor"]["runs"], [0.5, 0.75])
+        with self.assertRaisesRegex(ValueError, "Conflicting reviews"):
+            compare(
+                self.jobs[:2],
+                self.jobs[2:],
+                reviewed_terminations=[folder],
+                reviewed_deadlines=[folder],
+            )
+        artifact.write_text("# changed")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            reviewed()
+        trial["exception_info"]["exception_type"] = "NetworkConnectionError"
+        result.write_text(json.dumps(trial))
+        with self.assertRaisesRegex(ValueError, "mismatched review"):
             reviewed()
 
     def test_non_model_or_missing_model_rejected(self):

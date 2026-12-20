@@ -22,11 +22,17 @@ SOURCE_COMMIT = "20d8db469da1b7aff4e9f3b5854f3c92da025d8a"
 SOURCE_SHA256 = "05dcc0005f97f11eab39a72d17a555bf94ad455bd826b41711d2d0629e8f3df3"
 DATA_COMMIT = "2cb931214415061ad61e97ff53bd359b3a6c7e2a"
 MANIFEST_SHA256 = "7fbdb87ae7b7dbd690daccdf960e02613f8b6a5fdacc373b44fadecca64e0578"
+# Explicit v1.2 release scope. Do not expand it based on a user's existing cache.
+SUPPORTED_IDS = frozenset(
+    f"{domain}_{index:03d}"
+    for domain, size in (("ict", 100), ("flame", 10), ("mpfb", 10))
+    for index in range(size)
+)
 # Regenerated with USC-ICT/ICT-FaceKit@da5f95a607f5e6b37755b38d3385d7f2853732e5.
 INIT_MANIFEST_SHA256 = (
-    "45b7f2f3e8ee00ddf29bdba5604eceedd07f5e54a34f09287200decd45e39351"
+    "78fda2aedf6a48cf5d54b44f4cbd25638b58eb4d9f37fbdf78fb687b1d838d70"
 )
-INIT_SCRIPTS_SHA256 = "704746557de8a632517e99fb826ef9f65f50c2d7e42679b1bb34808eac5fbb77"
+INIT_SCRIPTS_SHA256 = "0d17647a867857d3e13d29a9b426a11ffcb65f6577879590db79fa3d76f725d2"
 RUNTIME = (
     "blenderfacebench/surface.py",
     "blenderfacebench/blender/worker.py",
@@ -77,21 +83,27 @@ def check_digest(path: Path, expected: str) -> None:
 
 
 def check_initialization(root: Path, ids: list[str]) -> None:
-    manifest = root / "manifest.json"
-    check_digest(manifest, INIT_MANIFEST_SHA256)
-    samples = json.loads(manifest.read_text())["samples"]
+    # Pin provenance and all 120 supported entries, independent of key order or
+    # whether the local manifest also lists out-of-scope identities.
+    manifest = json.loads((root / "manifest.json").read_text())
+    entries = manifest.get("samples", {})
+    if not SUPPORTED_IDS.issubset(entries) or not SUPPORTED_IDS.issuperset(ids):
+        raise ValueError("Expected all 120 supported identities in init manifest.json")
+    samples = {name: entries[name] for name in SUPPORTED_IDS}
+    manifest["samples"] = samples
+    canonical = json.dumps(manifest, sort_keys=True).encode()
+    if hashlib.sha256(canonical).hexdigest() != INIT_MANIFEST_SHA256:
+        raise ValueError("Unexpected SHA256 for initialization manifest.json")
     for sample in ids:
         check_digest(root / sample / "init_mesh.npz", samples[sample]["sha256"])
-    # The manifest hashes only meshes, not the executable starting scripts.
-    # Pin the entire script set from the same full mean-face build, even when
-    # selecting only a subset for parity.
+    # Upstream hashes meshes only, so pin the executable scripts separately.
     digest = hashlib.sha256()
-    for sample in sorted(samples):
+    for sample in sorted(SUPPORTED_IDS):
         with (root / sample / "init_solution.py").open("rb") as stream:
             digest.update(hashlib.file_digest(stream, "sha256").digest())
     if digest.hexdigest() != INIT_SCRIPTS_SHA256:
         raise ValueError(
-            "Unexpected initialization scripts; rebuild the full pinned mean-face set"
+            "Unexpected initialization scripts; rebuild the pinned 120-identity mean-face set"
         )
 
 
@@ -112,13 +124,19 @@ def select_ids(
         raise ValueError(f"Unknown split: {split}")
     if limit is not None and limit < 1:
         raise ValueError("--limit must be positive")
-    allowed = PARITY_IDS if split == "parity" else available
+    allowed = (
+        PARITY_IDS
+        if split == "parity"
+        else [s for s in available if s in SUPPORTED_IDS]
+    )
     if task_ids:
         ids = [name.removeprefix("easy-").replace("-", "_") for name in task_ids]
         if split == "default" and any(name.startswith("easy-") for name in task_ids):
             raise ValueError("Use --split easy for easy tasks")
         if len(ids) != len(set(ids)):
             raise ValueError("Duplicate task IDs")
+        if not SUPPORTED_IDS.issuperset(ids):
+            raise ValueError("Only ICT, FLAME and MPFB v1.2 tasks are supported")
         unknown = set(ids) - set(allowed)
         if unknown:
             raise ValueError(f"Unknown tasks in {split}: {sorted(unknown)}")
@@ -216,7 +234,13 @@ class BlenderFaceBenchAdapter:
             shutil.copyfile(self.repo_path / module, dest)
         shutil.copyfile(self.repo_path / "images/verifier/grade.py", tests / "grade.py")
         (tests / "Dockerfile").write_text(verifier_file)
-        shutil.copyfile(TEMPLATE / "tests/test.sh", tests / "test.sh")
+        shutil.copyfile(
+            Path(__file__).with_name("validation.py"), tests / "validation.py"
+        )
+        wrapper = (TEMPLATE / "tests/test.sh").read_text()
+        (tests / "test.sh").write_text(
+            wrapper.replace("@SPLIT@", config["metadata"]["split"])
+        )
 
     def run(self) -> None:
         builder = self.repo_path / "scripts/build_tasks.py"
@@ -226,6 +250,13 @@ class BlenderFaceBenchAdapter:
         prefix = "" if self.split == "default" else "easy-"
         targets = {s: self.output_dir / (prefix + s.replace("_", "-")) for s in ids}
         self.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # --overwrite replaces matching tasks only. Never silently leave legacy
+        # FaceScape tasks in a directory that a user might publish as a whole.
+        for path in self.output_dir.iterdir():
+            if path.name.removeprefix("easy-").replace("-", "_").startswith("fs_pub_"):
+                raise ValueError(
+                    "Legacy FaceScape output detected; use a fresh --output-dir"
+                )
         for target in targets.values():
             if target.is_symlink():
                 raise ValueError(f"Refusing to replace symlink: {target}")

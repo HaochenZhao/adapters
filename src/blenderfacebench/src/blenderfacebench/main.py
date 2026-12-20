@@ -1,4 +1,4 @@
-"""Generate private Harbor tasks from a local BlenderFaceBench v1.2 checkout."""
+"""Generate Harbor tasks for the 120 ICT, FLAME and MPFB identities in BlenderFaceBench v1.2."""
 
 import argparse
 import os
@@ -21,16 +21,20 @@ def main() -> None:
         help="Original checkout containing scripts/build_tasks.py (or set BFB_ROOT)",
     )
     parser.add_argument(
-        "--data", type=Path, help="fetch --with-private output (default: REPO/data)"
+        "--data",
+        type=Path,
+        help="fetch --with-private --subset ict --subset flame --subset mpfb output (default: REPO/data)",
     )
     parser.add_argument(
-        "--init-dir", type=Path, help="Mean faces (default: REPO/init-mean-face)"
+        "--init-dir",
+        type=Path,
+        help="Mean faces for the 120 supported identities (default: REPO/init-mean-face)",
     )
     parser.add_argument(
         "--split",
         choices=("default", "easy", "parity"),
         default="default",
-        help="Empty scene, ICT mean face, or the proposed 10-task easy ICT subset",
+        help="Empty scene, ICT mean face, or the 10-task easy ICT subset",
     )
     parser.add_argument(
         "--output-dir",
